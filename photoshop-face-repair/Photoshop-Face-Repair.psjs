@@ -1,0 +1,75 @@
+const { app, core, imaging } = require('photoshop');
+const { storage } = require('uxp');
+
+async function run() {
+  const folder = await storage.localFileSystem.getFolder();
+  if (!folder) return;
+  const files = new Map((await folder.getEntries()).map(entry => [entry.name, entry]));
+  if (files.has('repaired.psd')) throw new Error('Choose a fresh job folder.');
+  const spec = JSON.parse(await files.get('job.json').read());
+  if (spec.version !== 1 || !Number.isInteger(spec.width) || !Number.isInteger(spec.height)
+    || spec.width < 1 || spec.height < 1 || spec.width * spec.height > 40_000_000
+    || !Array.isArray(spec.layers) || spec.layers.length < 1 || spec.layers.length > 8) {
+    throw new Error('Invalid job manifest.');
+  }
+  for (const [index, face] of spec.layers.entries()) {
+    const { left, top, width, height } = face;
+    if (face.index !== index + 1 || typeof face.name !== 'string'
+      || ![left, top, width, height].every(Number.isInteger)
+      || left < 0 || top < 0 || width < 1 || height < 1
+      || left + width > spec.width || top + height > spec.height) {
+      throw new Error('Face bounds fall outside the poster.');
+    }
+  }
+  const binary = storage.formats.binary;
+  await core.executeAsModal(async () => {
+    const document = await app.open(files.get('poster.png'));
+    if (document.width !== spec.width || document.height !== spec.height) {
+      throw new Error('Opened poster dimensions do not match the job.');
+    }
+
+    for (const face of spec.layers) {
+      const { left, top, width, height, index, name } = face;
+      const rgb = new Uint8Array(await files.get(index + '-rgb.raw').read({ format: binary }));
+      const localMask = new Uint8Array(
+        await files.get(index + '-mask.raw').read({ format: binary })
+      );
+      if (rgb.length !== width * height * 3 || localMask.length !== width * height) {
+        throw new Error('Face patch or mask has the wrong size.');
+      }
+      const fullMask = new Uint8Array(spec.width * spec.height);
+      for (let y = 0; y < height; y++) {
+        fullMask.set(localMask.subarray(y * width, (y + 1) * width),
+          (top + y) * spec.width + left);
+      }
+      const layer = await document.createLayer({ name });
+      const pixels = await imaging.createImageDataFromBuffer(rgb, {
+        width, height, components: 3, colorSpace: 'RGB', colorProfile: 'sRGB IEC61966-2.1',
+      });
+      try {
+        await imaging.putPixels({
+          documentID: document.id, layerID: layer.id, imageData: pixels,
+          targetBounds: { left, top }, replace: true,
+        });
+      } finally {
+        pixels.dispose();
+      }
+      const gray = await imaging.createImageDataFromBuffer(fullMask, {
+        width: spec.width, height: spec.height, components: 1, chunky: false,
+        colorSpace: 'Grayscale', colorProfile: 'Gray Gamma 2.2',
+      });
+      try {
+        await imaging.putLayerMask({
+          documentID: document.id, layerID: layer.id, imageData: gray, kind: 'user',
+        });
+      } finally {
+        gray.dispose();
+      }
+    }
+    const output = await folder.createFile('repaired.psd', { overwrite: false });
+    await document.saveAs.psd(output, {}, true);
+  }, { commandName: 'Repair poster faces' });
+  await core.showAlert('Saved repaired.psd. Run the companion check to verify the masks.');
+}
+
+run().catch(error => core.showAlert('Face repair stopped: ' + error.message));
